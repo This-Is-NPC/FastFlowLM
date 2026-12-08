@@ -67,6 +67,7 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         h.memset((bf16)0.0f);
     }
     embedding = Embedding(desc.vocab_size, desc.D);
+    init_batch_api();
 }
 
 lfm3_npu::Impl::~Impl() = default;
@@ -468,6 +469,57 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
     return logits;
 }
 
+void lfm3_npu::Impl::b8_ensure_host() {
+    if (!b8) return;
+    b8->stop_persist();
+    if (b8_slot0_dirty) {
+        b8->export_slot(0, conv_hist, conv_index, kv_cache, MAX_L);
+        conv_state = conv_where::host;
+        std::fill(kv_owner.begin(), kv_owner.end(), 0);
+        b8_slot0_dirty = false;
+    }
+}
+
+int lfm3_npu::Impl::batch_prefill_slot(int slot, const int* ids, int n, uint16_t* out_logits) {
+    if (!b8 || !b8->ready || slot < 0 || slot >= lfm3_batch8_ctx::MAX_BATCH || n <= 0) return -1;
+    b8->stop_persist();
+    if (b8->slots[slot].conv_ring.empty()) b8->reset_slot(slot);
+    const int cur_ctx = b8->slots[slot].ctx;
+    if ((uint32_t)(cur_ctx + n) > MAX_L) return -1;
+
+    // Load slot's existing state (if any) into Impl's linear prefill buffers
+    clear_context();
+    if (cur_ctx > 0) {
+        b8->export_slot(slot, conv_hist, conv_index, kv_cache, MAX_L);
+        conv_state = conv_where::host;
+        std::fill(kv_owner.begin(), kv_owner.end(), 0);
+        ctx = cur_ctx;
+        note_context();
+    }
+    std::vector<int> v(ids, ids + n);
+    buffer<bf16> logits = prefill(v, nullptr);
+    b8->import_slot(slot, ctx, conv_hist, conv_index, kv_cache, MAX_L);
+    b8_slot0_synced = (slot == 0);
+    b8_slot0_dirty = false;
+    if (out_logits && logits.size() >= desc.vocab_size) {
+        std::memcpy(out_logits, logits.data(), (size_t)desc.vocab_size * sizeof(uint16_t));
+    }
+    return b8->slots[slot].ctx;
+}
+
+int lfm3_npu::Impl::batch_decode(const int* slots_in, const int* ids, int B, uint16_t* out_logits) {
+    if (!b8 || !b8->ready || B < 1 || B > lfm3_batch8_ctx::MAX_BATCH) return -1;
+    b8->decode_batch(slots_in, ids, B, layers, embedding, final_norm, out_logits);
+    for (int i = 0; i < B; i++) {
+        if (slots_in[i] == 0) {
+            ctx = b8->slots[0].ctx;
+            note_context();
+            b8_slot0_dirty = true;
+        }
+    }
+    return 0;
+}
+
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
     if (decode_npu) return decode_token(id);
     return run(&id, 1, true);
@@ -475,6 +527,8 @@ buffer<bf16> lfm3_npu::Impl::forward(int id) {
 
 buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     if (ids.empty()) throw std::runtime_error("lfm3_npu: empty prefill");
+    b8_ensure_host();
+    b8_slot0_synced = false;
     ensure_conv_host();
     kv_to_host();
     if (pctx && (int)ids.size() >= npu_prefill_min) return prefill_npu(ids);
@@ -490,11 +544,18 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
 }
 
 void lfm3_npu::Impl::set_context_length(int L) {
+    b8_ensure_host();
+    b8_slot0_synced = false;
     this->ctx = L;
     note_context();
 }
 
 void lfm3_npu::Impl::clear_context() {
+    if (b8) {
+        try { b8->stop_persist(); } catch (...) {}
+        b8_slot0_synced = false;
+        b8_slot0_dirty = false;
+    }
     conv_state = conv_where::host;
     for (auto& h : conv_hist) h.memset((bf16)0.0f);
     // a cleared context must look like a fresh engine: zero the K/V rows what earlier requests left behind
@@ -508,6 +569,7 @@ void lfm3_npu::Impl::clear_context() {
 }
 
 buffer<bf16> lfm3_npu::Impl::get_k_cache(int layer_idx, int idx) {
+    b8_ensure_host();
     kv_to_host();
     if (layer_idx < 0 || (uint32_t)layer_idx >= desc.num_hidden_layers || !desc.is_attn_layer(layer_idx)) return buffer<bf16>(0);
     buffer<bf16> r(desc.DK);
@@ -517,6 +579,7 @@ buffer<bf16> lfm3_npu::Impl::get_k_cache(int layer_idx, int idx) {
 }
 
 buffer<bf16> lfm3_npu::Impl::get_v_cache(int layer_idx, int idx) {
+    b8_ensure_host();
     kv_to_host();
     if (layer_idx < 0 || (uint32_t)layer_idx >= desc.num_hidden_layers || !desc.is_attn_layer(layer_idx)) return buffer<bf16>(0);
     buffer<bf16> r(desc.DV);
@@ -527,6 +590,7 @@ buffer<bf16> lfm3_npu::Impl::get_v_cache(int layer_idx, int idx) {
 
 int lfm3_npu::Impl::checkpoint() {
     // attention rows are addressed by position, so only the conv history and the length need saving
+    b8_ensure_host();
     ensure_conv_host();
     conv_ckpt.resize(conv_hist.size());
     for (size_t i = 0; i < conv_hist.size(); i++) {
@@ -543,6 +607,8 @@ int lfm3_npu::Impl::restore() {
         header_print("FLM", "No valid checkpoint found!");
         return -1;
     }
+    b8_ensure_host();
+    b8_slot0_synced = false;
     for (size_t i = 0; i < conv_hist.size(); i++)
         std::memcpy(conv_hist[i].data(), conv_ckpt[i].data(), conv_hist[i].size() * sizeof(bf16));
     conv_state = conv_where::host;
@@ -553,6 +619,7 @@ int lfm3_npu::Impl::restore() {
 
 void lfm3_npu::Impl::update_max_length(uint32_t new_max) {
     if (new_max <= MAX_L) return;
+    b8_ensure_host();
     kv_to_host();
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
         if (!desc.is_attn_layer(i)) continue;
@@ -570,6 +637,7 @@ void lfm3_npu::Impl::update_max_length(uint32_t new_max) {
     MAX_L = new_max;
     if (pctx) pctx->set_max_length(new_max);
     if (dseq) { dseq->set_max_length(new_max); seq_gen_L = -1; }
+    if (b8) { b8->update_max_length(new_max); b8_slot0_synced = false; }
 }
 
 void lfm3_npu::Impl::dump_layer(int li, const uint16_t* rows, int n) {
@@ -601,6 +669,7 @@ std::unique_ptr<hybrid_engine_state> lfm3_npu::Impl::new_state() {
 
 int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
     if (!kv_on_device()) return -1;
+    b8_ensure_host();
     header_print_r("FLM", "Reading state at context length " + std::to_string(ctx) + ", K/V rows from " + std::to_string(kv_from));
     ensure_conv_host();                        // the conv history lives in the device ring after NPU decode steps
     kv_to_dev();                               // rows the host wrote since the last sync reach the device; the helpers read the device copy
@@ -617,12 +686,16 @@ int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
 
 int lfm3_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
     if (!kv_on_device()) return -1;
+    b8_ensure_host();
+    b8_slot0_synced = false;
     kv_to_dev();
     return kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
 }
 
 int lfm3_npu::Impl::write_state(const hybrid_engine_state& state) {
     if (!kv_on_device()) return -1;
+    b8_ensure_host();
+    b8_slot0_synced = false;
     // check the conv blobs before anything is written
     bool ok = state.state.size() == kv_cache.size();
     for (uint32_t i = 0; ok && i < desc.num_hidden_layers; i++) {
@@ -677,5 +750,92 @@ int lfm3_npu::read_state(hybrid_engine_state& state, int kv_from) { return this-
 int lfm3_npu::write_state(const hybrid_engine_state& state) { return this->_impl->write_state(state); }
 int lfm3_npu::write_state_kv(const hybrid_engine_state& state) { return this->_impl->write_state_kv(state); }
 extern "C" const flm_state_api* lfm3_npu_state_api(void* engine) { return hybrid_state_api<lfm3_npu>(engine); }
+
+namespace {
+inline lfm3_npu* as_lfm3(void* engine) {
+    if (!engine) return nullptr;
+    return dynamic_cast<lfm3_npu*>(reinterpret_cast<causal_lm*>(engine));
+}
+} // namespace
+
+int lfm3_npu::Impl::api_is_ready(void* e) {
+    lfm3_npu* p = as_lfm3(e);
+    return (p && p->_impl && p->_impl->b8 && p->_impl->b8->ready) ? 1 : 0;
+}
+int lfm3_npu::Impl::api_reset_slot(void* e, int slot) {
+    try {
+        lfm3_npu* p = as_lfm3(e);
+        if (!p || !p->_impl || !p->_impl->b8 || slot < 0 || slot >= lfm3_batch8_ctx::MAX_BATCH) return -1;
+        p->_impl->b8->reset_slot(slot);
+        if (slot == 0) { p->_impl->b8_slot0_synced = false; p->_impl->b8_slot0_dirty = false; }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+int lfm3_npu::Impl::api_fork_slot(void* e, int src, int dst) {
+    try {
+        lfm3_npu* p = as_lfm3(e);
+        if (!p || !p->_impl || !p->_impl->b8 ||
+            src < 0 || src >= lfm3_batch8_ctx::MAX_BATCH ||
+            dst < 0 || dst >= lfm3_batch8_ctx::MAX_BATCH) return -1;
+        p->_impl->b8->fork_slot(src, dst);
+        if (dst == 0) {
+            p->_impl->ctx = p->_impl->b8->slots[0].ctx;
+            p->_impl->note_context();
+            p->_impl->b8_slot0_synced = true;
+            p->_impl->b8_slot0_dirty = true;
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+int lfm3_npu::Impl::api_slot_ctx(void* e, int slot) {
+    lfm3_npu* p = as_lfm3(e);
+    if (!p || !p->_impl || !p->_impl->b8 || slot < 0 || slot >= lfm3_batch8_ctx::MAX_BATCH) return -1;
+    return p->_impl->b8->slots[slot].ctx;
+}
+int lfm3_npu::Impl::api_prefill_slot(void* e, int slot, const int* ids, int n, uint16_t* out_logits) {
+    try {
+        lfm3_npu* p = as_lfm3(e);
+        if (!p || !p->_impl || !ids) return -1;
+        return p->_impl->batch_prefill_slot(slot, ids, n, out_logits);
+    } catch (...) {
+        return -1;
+    }
+}
+int lfm3_npu::Impl::api_decode_batch(void* e, const int* slots, const int* ids, int B, uint16_t* out_logits) {
+    try {
+        lfm3_npu* p = as_lfm3(e);
+        if (!p || !p->_impl || !slots || !ids || !out_logits) return -1;
+        return p->_impl->batch_decode(slots, ids, B, out_logits);
+    } catch (...) {
+        return -1;
+    }
+}
+void lfm3_npu::Impl::api_stop_persist(void* e) {
+    try {
+        lfm3_npu* p = as_lfm3(e);
+        if (p && p->_impl && p->_impl->b8) p->_impl->b8->stop_persist();
+    } catch (...) {}
+}
+void lfm3_npu::Impl::init_batch_api() {
+    batch_api_table.max_batch = lfm3_batch8_ctx::MAX_BATCH;
+    batch_api_table.vocab_size = static_cast<int>(desc.vocab_size);
+    batch_api_table.is_ready = &Impl::api_is_ready;
+    batch_api_table.reset_slot = &Impl::api_reset_slot;
+    batch_api_table.fork_slot = &Impl::api_fork_slot;
+    batch_api_table.slot_ctx = &Impl::api_slot_ctx;
+    batch_api_table.prefill_slot = &Impl::api_prefill_slot;
+    batch_api_table.decode_batch = &Impl::api_decode_batch;
+    batch_api_table.stop_persist = &Impl::api_stop_persist;
+}
+
+extern "C" const lfm3_batch_api* lfm3_npu_batch_api(void* engine) {
+    lfm3_npu* m = as_lfm3(engine);
+    if (!m || !m->_impl) return nullptr;
+    return &m->_impl->batch_api_table;
+}
 
 lfm3_npu::~lfm3_npu() { delete this->_impl; }

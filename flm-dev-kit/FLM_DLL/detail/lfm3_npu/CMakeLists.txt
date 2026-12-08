@@ -55,6 +55,7 @@ file(GLOB SOURCES CONFIGURE_DEPENDS
 # Only include the specific headers needed for lfm3_npu
 set(HEADERS
     "lfm3_npu_detail.hpp"
+    "lfm3_batch8.hpp"
     "lfm3_cpu.hpp"
     "lfm3_model_def.hpp"
     "lfm3_prefill.hpp"

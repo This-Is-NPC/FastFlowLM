@@ -817,6 +817,7 @@ conv1d runs on the host.
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
+| `batch8.xclbin` | `xclbins-LiquidAI_lfm3_batch8_bin` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_0_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |

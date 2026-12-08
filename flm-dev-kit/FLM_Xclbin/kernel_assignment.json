@@ -617,6 +617,7 @@
       "folder": "LFM3-1.7B-NPU2",
       "kernels": {
         "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
+        "batch8.xclbin": "xclbins-LiquidAI_lfm3_batch8_bin",
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
         "layer.xclbin": "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"

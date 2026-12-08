@@ -5,6 +5,7 @@
 /// \note LFM3 (conv + sliding-window + full attention, sandwich norm, per-head attention gate).
 ///       Stages run on the host unless an NPU stage is enabled (see detail/lfm3_npu/README.md).
 #pragma once
+#include <cstdint>
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -71,3 +72,18 @@ private:
 
 /// \brief the saved-state table of this engine (flm_state_api.h); nullptr if `engine` is not a lfm3_npu
 extern "C" const flm_state_api* lfm3_npu_state_api(void* engine);
+
+/// \brief C-ABI multi-slot continuous batching table for LFM3 persistent B=1..8 NPU decode.
+struct lfm3_batch_api {
+    int max_batch;
+    int vocab_size;
+    int (*is_ready)(void* engine);
+    int (*reset_slot)(void* engine, int slot);
+    int (*fork_slot)(void* engine, int src_slot, int dst_slot);
+    int (*slot_ctx)(void* engine, int slot);
+    int (*prefill_slot)(void* engine, int slot, const int* ids, int n, uint16_t* out_logits);
+    int (*decode_batch)(void* engine, const int* slots, const int* ids, int B, uint16_t* out_logits);
+    void (*stop_persist)(void* engine);
+};
+
+extern "C" const lfm3_batch_api* lfm3_npu_batch_api(void* engine);

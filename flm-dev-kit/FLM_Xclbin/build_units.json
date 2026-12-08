@@ -437,6 +437,12 @@
         "xclbins-LiquidAI_conv1d"
       ]
     },
+    "LiquidAI/lfm3_batch8_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_batch8_bin"
+      ]
+    },
     "LiquidAI/lfm3_npu_bin": {
       "model_types": [
         "LFM3_1_7B"

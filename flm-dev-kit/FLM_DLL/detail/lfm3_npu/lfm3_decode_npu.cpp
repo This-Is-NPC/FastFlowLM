@@ -10,8 +10,8 @@
 using namespace lfm3_cpu;
 
 /// \file lfm3_decode_npu.cpp
-/// NPU decode of the LFM3 engine. The decode layer xclbin (FLM_Xclbin/LiquidAI/lfm3_npu_bin) runs a whole layer
-/// (conv or attention) for one token.
+/// NPU decode of the LFM3 engine: persistent B=1..8 overlay (batch8.xclbin) when available and supported,
+/// falling back to the per-layer overlay (layer.xclbin) or host decode.
 
 void lfm3_npu::Impl::init_decode() {
     if (!npu) return;
@@ -21,6 +21,33 @@ void lfm3_npu::Impl::init_decode() {
     if (mode == "host") return;
     const char* xdir = std::getenv("LFM3_XCLBIN_DIR");
     const std::string dir = (xdir && xdir[0]) ? std::string(xdir) : utils::path_join(config.exec_path, "xclbins", config.model_name);
+
+    // Try persistent B=1..8 overlay (batch8.xclbin) first unless LFM3_BATCH8=0
+    const char* b8_env = std::getenv("LFM3_BATCH8");
+    const bool allow_b8 = !(b8_env && std::strcmp(b8_env, "0") == 0);
+    if (allow_b8 && mode == "full" && lfm3_batch8_ctx::is_supported(desc)) {
+        std::string b8_path;
+        if (const char* p = std::getenv("LFM3_BATCH8_XCLBIN"); p && p[0]) b8_path = p;
+        else b8_path = utils::path_join(dir, "batch8.xclbin");
+        if (std::filesystem::exists(b8_path)) {
+            bool kv_i8 = false;
+            if (const char* kv = std::getenv("LFM3_KV_BITS")) kv_i8 = (std::atoi(kv) == 8);
+            else if (const char* kv = std::getenv("FLM_KV_CACHE_BITS")) kv_i8 = (std::atoi(kv) == 8);
+            try {
+                b8 = std::make_unique<lfm3_batch8_ctx>(npu, b8_path, desc, MAX_L, kv_i8);
+                decode_verify = std::getenv("LFM3_DECODE_VERIFY") != nullptr;
+                decode_npu = true;
+                decode_conv = false;
+                decode_attn = false;
+                kv_owner.assign(desc.num_hidden_layers, 0);
+                header_print("FLM", std::string("lfm3 decode: persistent B=1..8 NPU (") + b8_path + ", KV=" + (kv_i8 ? "INT8" : "BF16") + ")");
+                return;
+            } catch (const std::exception& e) {
+                b8.reset();
+                header_print("WARNING", std::string("lfm3 batch8 init failed (") + e.what() + "); falling back to layer.xclbin");
+            }
+        }
+    }
 
     const std::string path = utils::path_join(dir, "layer.xclbin");
     if (!std::filesystem::exists(path)) {
@@ -89,6 +116,12 @@ static void lfm3_lm_head_to_device(uint8_t* dst, const uint8_t* src_plain, size_
 }
 
 void lfm3_npu::Impl::build_decode_weights() {
+    if (b8) {
+        b8->build_weights(layers, lm_head, final_norm);
+        b8_slot0_synced = false;
+        b8_slot0_dirty = false;
+        return;
+    }
     const uint32_t D = desc.D, K = desc.conv_kernel, L = desc.num_hidden_layers;
     d_rms.assign(L, buffer<bf16>());
     d_taps.assign(L, buffer<bf16>());
@@ -236,6 +269,50 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     if ((uint32_t)(ctx + 1) > MAX_L) throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     if (id < 0 || (uint32_t)id >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
 
+    if (b8 && b8->ready) {
+        buffer<bf16> ref_logits;
+        if (decode_verify) {
+            b8_ensure_host();
+            const int saved_ctx = ctx;
+            // Save conv_hist before host reference run advances it
+            std::vector<std::vector<uint16_t>> saved_conv(conv_hist.size());
+            for (size_t i = 0; i < conv_hist.size(); i++) {
+                saved_conv[i].resize(conv_hist[i].size());
+                std::memcpy(saved_conv[i].data(), conv_hist[i].data(), conv_hist[i].size() * sizeof(uint16_t));
+            }
+            ref_logits = run(&id, 1, true);
+            // Restore host state to pre-token so b8 runs on the exact same pre-token state
+            ctx = saved_ctx;
+            for (size_t i = 0; i < conv_hist.size(); i++)
+                std::memcpy(conv_hist[i].data(), saved_conv[i].data(), conv_hist[i].size() * sizeof(uint16_t));
+            b8_slot0_synced = false;
+        }
+        if (!b8_slot0_synced) {
+            ensure_conv_host();
+            kv_to_host();
+            b8->import_slot(0, ctx, conv_hist, conv_index, kv_cache, MAX_L);
+            b8_slot0_synced = true;
+            b8_slot0_dirty = false;
+        }
+        buffer<bf16> logits(desc.vocab_size);
+        const int slot0 = 0;
+        b8->decode_batch(&slot0, &id, 1, layers, embedding, final_norm, u16p(logits.data()));
+        ctx += 1;
+        note_context();
+        b8_slot0_dirty = true;
+        if (decode_verify) {
+            const double c = cos_bf16(u16p(logits.data()), u16p(ref_logits.data()), desc.vocab_size);
+            int a = 0, b = 0; float va = -1e30f, vb = -1e30f;
+            for (uint32_t i = 0; i < desc.vocab_size; i++) {
+                const float p = bf2f(u16p(logits.data())[i]), q = bf2f(u16p(ref_logits.data())[i]);
+                if (p > va) { va = p; a = (int)i; }
+                if (q > vb) { vb = q; b = (int)i; }
+            }
+            std::fprintf(stderr, "batch8 verify pos %d: cos(npu, host) = %.6f  top1 npu=%d host=%d %s\n",
+                         ctx - 1, c, a, b, a == b ? "MATCH" : "DIFFERENT");
+        }
+        return logits;
+    }
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     static const bool trace = std::getenv("LFM3_DECODE_TRACE") != nullptr;

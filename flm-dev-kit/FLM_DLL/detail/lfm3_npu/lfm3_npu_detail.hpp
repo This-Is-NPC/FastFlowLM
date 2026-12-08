@@ -7,6 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
+#include "lfm3_batch8.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -60,7 +61,8 @@ struct lfm3_npu::Impl {
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)
 
-    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant or decode layer)
+    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant or legacy layer.xclbin).
+    /// Persistent batch8 packs its own device BOs (w_body0/w_body1/w_lm) and does not use layer_mgr.
     bool proj_on_device() const { return pctx != nullptr || layer_mgr != nullptr; }
     buffer<u8> alloc_proj(size_t bytes) {
         if (pctx) return pctx->dq_mgr->create_bo_buffer<u8>(bytes);
@@ -68,6 +70,23 @@ struct lfm3_npu::Impl {
         return buffer<u8>(bytes);
     }
     void sync_proj(buffer<u8>& proj) { if (proj_on_device()) proj.sync_to_device(); }
+
+    // ---- Persistent B=1..8 NPU decode (FLM_Xclbin/LiquidAI/lfm3_batch8_bin) ----
+    std::unique_ptr<lfm3_batch8_ctx> b8;
+    lfm3_batch_api batch_api_table{};
+    void init_batch_api();
+    static int api_is_ready(void* e);
+    static int api_reset_slot(void* e, int slot);
+    static int api_fork_slot(void* e, int src, int dst);
+    static int api_slot_ctx(void* e, int slot);
+    static int api_prefill_slot(void* e, int slot, const int* ids, int n, uint16_t* out_logits);
+    static int api_decode_batch(void* e, const int* slots, const int* ids, int B, uint16_t* out_logits);
+    static void api_stop_persist(void* e);
+    bool b8_slot0_synced = false;            ///< slot 0 matches host conv_hist + kv_cache
+    bool b8_slot0_dirty = false;             ///< slot 0 has newer tokens than host conv_hist + kv_cache
+    void b8_ensure_host();                   ///< stop persist and flush dirty slot 0 back to host buffers
+    int batch_prefill_slot(int slot, const int* ids, int n, uint16_t* out_logits);
+    int batch_decode(const int* slots, const int* ids, int B, uint16_t* out_logits);
 
     // ---- NPU decode (layer.xclbin of FLM_Xclbin/LiquidAI/lfm3_npu_bin) ----
     // LFM3_DECODE = host | conv (default when the xclbin is present): which layers run on the NPU. Conv layers first;

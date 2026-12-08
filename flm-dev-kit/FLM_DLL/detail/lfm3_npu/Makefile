@@ -119,8 +119,14 @@ harness: all
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
 
+# Multi-agent B=1..8 parity & throughput benchmark
+batch8_bench: all
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/lfm3_batch8_bench tools/lfm3_batch8_bench.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -llfm3_npu -lq4_npu_eXpress -lgemm -ldequant -lmha $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
 -include $(DEPS)
-.PHONY: all clean test directories harness
+.PHONY: all clean test directories harness batch8_bench
 
 else
 
