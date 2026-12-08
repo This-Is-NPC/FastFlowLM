@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <random>
 
@@ -754,6 +755,7 @@ void WebServer::stop() {
         }
         for (const auto& session : sessions) session->close_connection();
     });
+    if (on_stop_) on_stop_();
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
     turn_workers_.join();
@@ -766,6 +768,60 @@ void WebServer::stop() {
         }
     }
     io_threads_.clear();
+}
+
+bool WebServer::acquire_exclusive_turn_blocking(const std::atomic<bool>& stop_flag) {
+    struct AcquireState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool granted = false;
+        bool abandoned = false;
+    };
+    auto state = std::make_shared<AcquireState>();
+    const void* key = state.get();
+    for (;;) {
+        if (!running || stop_flag.load()) return false;
+        const auto admission = npu_request_coordinator_.admit(
+            key,
+            [] { return AcceleratorRequestCoordinator::Target::exclusive; },
+            [this, state](AcceleratorRequestCoordinator::Target, bool) {
+                bool release_now = false;
+                {
+                    std::lock_guard<std::mutex> lk(state->mu);
+                    if (state->abandoned) {
+                        release_now = true;
+                    } else {
+                        state->granted = true;
+                    }
+                }
+                if (release_now) {
+                    npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive);
+                } else {
+                    state->cv.notify_one();
+                }
+            });
+        if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
+            return true;
+        }
+        if (admission == AcceleratorRequestCoordinator::Admission::queued) {
+            std::unique_lock<std::mutex> lk(state->mu);
+            while (!state->granted) {
+                if (!running || stop_flag.load()) {
+                    state->abandoned = true;
+                    const bool already_granted = state->granted;
+                    lk.unlock();
+                    npu_request_coordinator_.cancel(key);
+                    if (already_granted) {
+                        npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive);
+                    }
+                    return false;
+                }
+                state->cv.wait_for(lk, std::chrono::milliseconds(10));
+            }
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 ///@brief register active request
@@ -1078,6 +1134,81 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
         process_task(Target::exclusive, false);
         return false;
+    }
+
+    // Continuous-batching fast path for concurrent /v1/chat/completions on models that support it (e.g. LFM3 B=1..8).
+    const bool is_auto_model_req = session->chat_request.body.is_object() &&
+        session->chat_request.body.contains("model") &&
+        session->chat_request.body["model"].is_string() &&
+        session->chat_request.body["model"].get<std::string>() == "auto";
+    if (is_chat && batch_chat_handler_ && !chat_parse_error && !is_auto_model_req &&
+        session->chat_request.body.is_object()) {
+        std::string request_id;
+        const auto& tracking = session->chat_request.body;
+        if (tracking.contains("request_id") && tracking["request_id"].is_string()) {
+            request_id = tracking["request_id"].get<std::string>();
+        } else {
+            static std::atomic<int> batch_req_counter{0};
+            request_id = "breq_" + std::to_string(batch_req_counter.fetch_add(1));
+        }
+        auto batch_active = std::make_shared<std::atomic<bool>>(true);
+        register_active_request(request_id, cancellation_token);
+        auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token, batch_active] {
+            if (batch_active->load()) {
+                cancellation_token->complete();
+                unregister_active_request(request_id, cancellation_token);
+            }
+        });
+        auto send_response_batch = [res_ptr, session, route_proto, unregister, request_use](const json& response_data) {
+            if (session && session->is_streaming()) {
+                const auto err = flm::error_model::extract_error(response_data)
+                    .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
+                session->abort_open_stream(route_proto, err);
+                unregister->complete();
+                return;
+            }
+            http::response<http::string_body> staged;
+            staged.version(res_ptr->version());
+            if (const auto err = flm::error_model::extract_error(response_data)) {
+                apply_error_response(staged, route_proto, *err);
+            } else {
+                staged.result(http::status::ok);
+                staged.body() = flm::error_model::dump_json(response_data);
+                staged.set(http::field::content_type, "application/json");
+                staged.prepare_payload();
+            }
+            if (session && !session->try_begin_response()) {
+                unregister->complete();
+                return;
+            }
+            *res_ptr = std::move(staged);
+            unregister->complete();
+            if (session) {
+                session->write_response_from_callback();
+            }
+        };
+        auto send_streaming_batch = [session](const json& data, bool is_final) {
+            if (session) {
+                session->write_streaming_response(data, is_final);
+            }
+        };
+        auto on_done_batch = [unregister, request_use, session]() {
+            unregister->complete();
+            // If cancelled/dropped before any HTTP response or SSE preamble started, close the socket
+            // so HttpSession releases its connection slot instead of leaking pending_ == 1.
+            if (session && !session->is_streaming() && session->try_begin_response()) {
+                session->close_connection();
+            }
+        };
+        if (batch_chat_handler_(session->chat_request.body,
+                                std::move(send_response_batch),
+                                std::move(send_streaming_batch),
+                                cancellation_token,
+                                std::move(on_done_batch))) {
+            return true;
+        }
+        batch_active->store(false);
+        unregister_active_request(request_id, cancellation_token);
     }
 
     auto admit_task = [this, process_task = std::move(process_task), route_proto, res_ptr, session,

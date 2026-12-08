@@ -3,9 +3,17 @@
 /// \note LiquidAI LFM3: ChatML, `<think>` opened by the template when thinking is on, Qwen-style XML tool calls.
 
 #include "AutoModel/modeling_lfm3.hpp"
+#include "AutoModel/model_request_error.hpp"
+#include "chat/chat_continue.hpp"
 #include "models/lfm3/flm/aie2p/lfm3_npu.hpp"
 #include "utils/utils.hpp"
 #include "metrices.hpp"
+#include <algorithm>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 /************              LFM3 family            **************/
 LFM3::LFM3(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "LFM3") {}
@@ -37,15 +45,92 @@ void LFM3::setup_tokenizer(std::string model_path) {
 }
 
 std::string LFM3::apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool continue_final_message) {
+    return this->apply_chat_template_with_think(messages, std::move(tools), this->enable_think, continue_final_message);
+}
+
+std::string LFM3::apply_chat_template_with_think(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool think_on, bool continue_final_message) {
     minja::chat_template_inputs inputs;
     minja::chat_template_options opt;
     opt.polyfill_tool_responses = false;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
-    inputs.extra_context["enable_thinking"] = this->enable_think;
+    inputs.extra_context["enable_thinking"] = think_on;
     if (!tools.empty() && this->tools_enabled())
         inputs.tools = tools;
     return this->_render_chat_template(inputs, continue_final_message, opt);
+}
+
+LFM3::BatchPromptRender LFM3::prepare_batch_prompt(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool think_on, bool continue_final_message) {
+    minja::chat_template_inputs inputs;
+    minja::chat_template_options opt;
+    opt.polyfill_tool_responses = false;
+    inputs.messages = messages;
+    inputs.extra_context = this->extra_context;
+    inputs.extra_context["enable_thinking"] = think_on;
+    if (!tools.empty() && this->tools_enabled())
+        inputs.tools = tools;
+
+    BatchPromptRender out;
+    std::string continued_turn;
+    if (!continue_final_message) {
+        inputs.add_generation_prompt = true;
+        try {
+            out.text = this->chat_tmpl->apply(inputs, opt);
+        } catch (const minja::TemplateException& e) {
+            throw ModelRequestError(400, false, std::string("chat template: ") + e.what(), "invalid_request_error");
+        }
+    } else {
+        if (inputs.messages.empty() || inputs.messages.back().value("role", "") != "assistant") {
+            throw ModelRequestError(400, false, "continue_final_message requires the last message to have role \"assistant\"",
+                                    "invalid_request_error");
+        }
+        const auto render = [&](const nlohmann::ordered_json& msgs, bool add_generation_prompt) {
+            minja::chat_template_inputs chat = inputs;
+            chat.messages = msgs;
+            chat.add_generation_prompt = add_generation_prompt;
+            return this->chat_tmpl->apply(chat, opt);
+        };
+        try {
+            chat_continued continued = chat_continue_prompt(render, inputs.messages);
+            out.text = std::move(continued.prompt);
+            continued_turn = std::move(continued.turn);
+        } catch (const minja::TemplateException& e) {
+            throw ModelRequestError(400, false, std::string("chat template: ") + e.what(), "invalid_request_error");
+        } catch (const std::invalid_argument& e) {
+            throw ModelRequestError(400, false, e.what(), "invalid_request_error");
+        }
+    }
+
+    out.tokens = this->tokenizer->encode(out.text);
+    if (continue_final_message) {
+        out.prompt_tail = std::move(continued_turn);
+    } else {
+        constexpr size_t PROMPT_TAIL_TOKENS = 32;
+        const size_t start = out.tokens.size() > PROMPT_TAIL_TOKENS ? out.tokens.size() - PROMPT_TAIL_TOKENS : 0;
+        for (size_t i = start; i < out.tokens.size(); ++i) {
+            out.prompt_tail += this->token_text(out.tokens[i]);
+        }
+    }
+    return out;
+}
+
+const lfm3_batch_api* LFM3::batch_api() const {
+    if (!this->lm_engine) return nullptr;
+    using fn_t = const lfm3_batch_api* (*)(void*);
+#ifdef _WIN32
+    static fn_t fn = []() -> fn_t {
+        HMODULE mod = GetModuleHandleA("lfm3_npu.dll");
+        return mod ? reinterpret_cast<fn_t>(GetProcAddress(mod, "lfm3_npu_batch_api")) : nullptr;
+    }();
+#else
+    static fn_t fn = reinterpret_cast<fn_t>(dlsym(RTLD_DEFAULT, "lfm3_npu_batch_api"));
+#endif
+    if (!fn) return nullptr;
+    return fn(static_cast<void*>(this->lm_engine));
+}
+
+bool LFM3::is_eos_token(int id) const {
+    return std::find(this->eos_token_ids.begin(), this->eos_token_ids.end(), id) != this->eos_token_ids.end();
 }
 
 bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {

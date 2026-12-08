@@ -33,6 +33,20 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr] { host_ptr->release_decision_turn(); },
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
+    rest_handler->set_batch_lease_hooks(
+        [host_ptr](const std::atomic<bool>& stop_flag) { return host_ptr->acquire_exclusive_turn_blocking(stop_flag); },
+        [host_ptr] { host_ptr->release_exclusive_turn(); });
+    server->set_on_stop([rest_handler] { rest_handler->stop_batch_scheduler(); });
+    server->set_batch_chat_handler([rest_handler](
+        const json& body,
+        std::function<void(const json&)> send_response,
+        std::function<void(const json&, bool)> send_streaming_response,
+        std::shared_ptr<CancellationToken> cancellation_token,
+        std::function<void()> on_done) {
+        return rest_handler->try_enqueue_lfm3_batch(
+            body, std::move(send_response), std::move(send_streaming_response),
+            std::move(cancellation_token), std::move(on_done));
+    });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,

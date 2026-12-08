@@ -151,6 +151,16 @@ public:
         const std::shared_ptr<CancellationToken>&,
         std::function<void(std::optional<json>, bool)>)>;
     void set_chat_prepare(ChatPrepare prepare) { prepare_chat_ = std::move(prepare); }
+    using BatchChatHandler = std::function<bool(
+        const json& body,
+        std::function<void(const json&)> send_response,
+        std::function<void(const json&, bool)> send_streaming_response,
+        std::shared_ptr<CancellationToken> cancellation_token,
+        std::function<void()> on_done)>;
+    void set_batch_chat_handler(BatchChatHandler handler) { batch_chat_handler_ = std::move(handler); }
+    void set_on_stop(std::function<void()> cb) { on_stop_ = std::move(cb); }
+    bool acquire_exclusive_turn_blocking(const std::atomic<bool>& stop_flag);
+    void release_exclusive_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
     AcceleratorRequestCoordinator::BusyState accelerator_busy_state() const { return npu_request_coordinator_.busy_state(); }
     bool try_acquire_decision_turn() { return npu_request_coordinator_.try_acquire_exclusive(); }
     void release_decision_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
@@ -232,6 +242,8 @@ private:
     AcceleratorRequestCoordinator npu_request_coordinator_;
     std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
     ChatPrepare prepare_chat_;
+    BatchChatHandler batch_chat_handler_;
+    std::function<void()> on_stop_;
     // Friend declaration for HttpSession to access private members
     friend class HttpSession;
 };

@@ -19,6 +19,7 @@
 #include "chat_core.hpp"
 #include "chat_logprobs.hpp"
 #include "protocol_openai_chat.hpp"
+#include "lfm3_batch_scheduler.hpp"
 #include "protocol_responses.hpp"
 #include "anthropic_request.hpp"
 #include "protocol_anthropic.hpp"
@@ -768,11 +769,27 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
             header_print("Error", "Failed to load default model: " + default_model_tag);
         }
     }
+    lfm3_batch_scheduler_ = std::make_unique<Lfm3BatchScheduler>();
 }
 
 ///@brief RestHandler destructor
 ///@return the rest handler
-RestHandler::~RestHandler() = default;
+RestHandler::~RestHandler() {
+    stop_batch_scheduler();
+}
+
+void RestHandler::set_batch_lease_hooks(std::function<bool(const std::atomic<bool>&)> acquire_exclusive,
+                                        std::function<void()> release_exclusive) {
+    if (lfm3_batch_scheduler_) {
+        lfm3_batch_scheduler_->set_lease_hooks({std::move(acquire_exclusive), std::move(release_exclusive)});
+    }
+}
+
+void RestHandler::stop_batch_scheduler() {
+    if (lfm3_batch_scheduler_) {
+        lfm3_batch_scheduler_->stop();
+    }
+}
 
 ///@brief Ensure the model is loaded
 ///@param model_tag the model tag
@@ -781,11 +798,16 @@ std::string RestHandler::current_chat_tag() const {
 }
 
 void RestHandler::evict_chat(std::size_t index) {
-    std::unique_ptr<ChatModel> removed;
+    std::shared_ptr<ChatModel> removed;
     {
         std::lock_guard lock(model_info_mutex);
         removed = std::move(chat_models[index]);
         if (index == last_chat && chat_models[1 - index]) last_chat = 1 - index;
+    }
+    if (removed && lfm3_batch_scheduler_) {
+        if (auto* lfm3 = dynamic_cast<LFM3*>(removed->engine.get())) {
+            lfm3_batch_scheduler_->evict_engine(lfm3->batch_engine_ptr());
+        }
     }
     // Release accelerator resources outside the inventory lock.
 }
@@ -889,7 +911,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             }
         }
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
-        auto record = std::make_unique<ChatModel>();
+        auto record = std::make_shared<ChatModel>();
         record->tag = plan.tag;
         record->selection = plan.selection;
         record->prefill_chunk = chunk;
@@ -2472,6 +2494,143 @@ void RestHandler::handle_openai_route(const json& raw_request,
     } catch (const std::exception& e) {
         send_response(ExceptionResponse(e));
     }
+}
+
+bool RestHandler::try_enqueue_lfm3_batch(const json& request,
+                                         std::function<void(const json&)> send_response,
+                                         StreamResponseCallback send_streaming_response,
+                                         std::shared_ptr<CancellationToken> cancellation_token,
+                                         std::function<void()> on_done) {
+    if (const char* s = std::getenv("LFM3_SERVE_BATCH"); s && std::strcmp(s, "0") == 0) {
+        return false;
+    }
+    if (!lfm3_batch_scheduler_ || !request.is_object()) return false;
+
+    // Validate OpenAI request fields identically; any error falls through to the standard handler.
+    json req = request;
+    ChatPreflight preflight;
+    if (preflight_openai_chat(req, preflight)) return false;
+
+    if (value_or(req, "logprobs", false)) return false;
+
+    const auto& constraint_request = preflight.constraint;
+    if (constraint_request.json_object || !constraint_request.json_schema.is_null() ||
+        constraint_request.tool_choice == chat_tool_choice::REQUIRED ||
+        constraint_request.tool_choice == chat_tool_choice::FUNCTION ||
+        !constraint_request.parallel_tool_calls) {
+        return false;
+    }
+    json tools = constraint_request.tool_choice == chat_tool_choice::NONE ? json::array() : preflight.tools;
+
+    std::optional<std::string> resolved_effort;
+    std::string effort_err;
+    if (!resolve_chat_reasoning_effort(req, false, false, false, resolved_effort, effort_err, preflight.effort_param)) {
+        return false;
+    }
+
+    // Reject media messages on the text-only LFM3 batch path before pinning the engine.
+    json& raw_messages = req.at("messages");
+    if (validate_chat_media(raw_messages, false)) return false;
+    for (const auto& m : raw_messages) {
+        if (m.contains("images") || m.contains("audios")) return false;
+        if (m.contains("content") && m.at("content").is_array()) {
+            for (const auto& part : m.at("content")) {
+                if (part.is_object() && part.value("type", "") != "text") return false;
+            }
+        }
+    }
+
+    // Resolve and pin a currently-loaded LFM3 ChatModel under model_info_mutex (zero UAF).
+    const std::string request_backend = value_or(req, "backend", std::string());
+    std::shared_ptr<ChatModel> pinned;
+    LFM3* lfm3 = nullptr;
+    const lfm3_batch_api* bapi = nullptr;
+    void* eng_ptr = nullptr;
+    std::string reply_model;
+    {
+        std::lock_guard lock(model_info_mutex);
+        const std::string requested_model = has_value(req, "model")
+            ? req.at("model").get<std::string>() : current_chat_tag();
+        if (requested_model == "auto") return false;
+        reply_model = requested_model;
+
+        std::size_t hit_idx = 0;
+        if (requested_model == "model-faker") {
+            pinned = chat_models[last_chat];
+            hit_idx = last_chat;
+            if (pinned) reply_model = pinned->tag;
+        } else {
+            const std::string canon = supported_models.rectify_model_tag(requested_model);
+            for (std::size_t i : {last_chat, 1 - last_chat}) {
+                if (chat_models[i] && chat_models[i]->tag == canon) {
+                    pinned = chat_models[i];
+                    hit_idx = i;
+                    break;
+                }
+            }
+        }
+        if (!pinned) return false;
+        if (!request_backend.empty() && request_backend != pinned->selection.backend) return false;
+        lfm3 = dynamic_cast<LFM3*>(pinned->engine.get());
+        if (!lfm3) return false;
+        bapi = lfm3->batch_api();
+        eng_ptr = lfm3->batch_engine_ptr();
+        if (!bapi || !eng_ptr || !bapi->is_ready(eng_ptr) || !lfm3->batch_tokenizer()) return false;
+        last_chat = hit_idx;
+    }
+
+    // All template rendering, message normalization, and tokenization happen inside
+    // Lfm3BatchScheduler::admit_new_jobs() while holding Target::exclusive (zero data races!).
+    auto job = std::make_unique<Lfm3BatchScheduler::Job>();
+    job->model_keepalive = pinned;
+    job->model = lfm3;
+    job->api = bapi;
+    job->eng = eng_ptr;
+    job->reply_model = std::move(reply_model);
+    job->raw_messages = raw_messages;
+    job->tools = std::move(tools);
+    job->stream = value_or(req, "stream", false);
+    job->include_usage = stream_include_usage(req);
+    job->ignore_eos = value_or(req, "ignore_eos", false);
+    job->continue_final = preflight.continue_final;
+    job->parse_tool_calls = !job->tools.empty() && constraint_request.tool_choice != chat_tool_choice::NONE;
+    if (has_value(req, "think") && req.at("think").is_boolean()) {
+        job->explicit_think = req.at("think").get<bool>();
+    }
+    job->resolved_effort = std::move(resolved_effort);
+    job->max_tokens = output_budget(req).value_or(4096);
+    job->min_tokens = value_or(req, "min_tokens", 0);
+    if (has_value(req, "temperature")) job->temperature = req.at("temperature").get<float>();
+    if (has_value(req, "top_k")) job->top_k = req.at("top_k").get<int>();
+    if (has_value(req, "top_p")) job->top_p = req.at("top_p").get<float>();
+    if (has_value(req, "min_p")) job->min_p = req.at("min_p").get<float>();
+    if (has_value(req, "repetition_penalty")) job->rep_penalty = req.at("repetition_penalty").get<float>();
+    if (has_value(req, "frequency_penalty")) job->freq_penalty = req.at("frequency_penalty").get<float>();
+    if (has_value(req, "presence_penalty")) job->pre_penalty = req.at("presence_penalty").get<float>();
+    if (has_value(req, "repeat_last_n")) {
+        const auto& n = req.at("repeat_last_n");
+        job->repeat_last_n = n.get<double>() > (std::numeric_limits<int>::max)() ? -1 : n.get<int>();
+    }
+    if (has_value(req, "seed")) job->seed = req.at("seed").get<uint64_t>();
+    const auto raw_limits = this->raw_rgb8_limits;
+    const bool cf = preflight.continue_final;
+    job->normalize_for_template = [raw_limits, cf](json msgs, std::string& err) -> json {
+        msgs = normalize_template(std::move(msgs), nullptr, &err, raw_limits, false);
+        if (!err.empty()) return msgs;
+        if (cf) {
+            err = continue_final_message_error(msgs);
+        }
+        return msgs;
+    };
+    job->on_burst_invalidate = [pinned]() {
+        pinned->prompt_cache.reset();
+    };
+    job->send_response = std::move(send_response);
+    job->send_streaming_response = std::move(send_streaming_response);
+    job->cancel = std::move(cancellation_token);
+    job->on_done = std::move(on_done);
+
+    return lfm3_batch_scheduler_->enqueue(std::move(job));
 }
 
 ///@brief Handle the openai chat completion request

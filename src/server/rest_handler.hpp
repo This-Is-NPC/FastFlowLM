@@ -38,6 +38,7 @@ using json = nlohmann::ordered_json;
 // Forward declaration
 struct CancellationToken;
 class chat_sink;
+class Lfm3BatchScheduler;
 
 ///@brief Stream callback type for sending streaming responses
 using StreamResponseCallback = std::function<void(const json&, bool)>; // data, is_final
@@ -114,6 +115,14 @@ public:
         std::function<bool(std::function<void()>)> post_decision_work;
     };
     void set_route_hooks(RouteHooks hooks) { route_hooks_ = std::move(hooks); }
+    void set_batch_lease_hooks(std::function<bool(const std::atomic<bool>&)> acquire_exclusive,
+                               std::function<void()> release_exclusive);
+    bool try_enqueue_lfm3_batch(const json& request,
+                                std::function<void(const json&)> send_response,
+                                StreamResponseCallback send_streaming_response,
+                                std::shared_ptr<CancellationToken> cancellation_token,
+                                std::function<void()> on_done);
+    void stop_batch_scheduler();
     /// Validate --auto-model / --auto-models against the catalog; throws std::invalid_argument on error.
     static std::vector<std::string> validate_auto_model_config(const model_list& models,
                                                                const program_args_t& args,
@@ -230,7 +239,7 @@ private:
 
     flm_rt::device* npu_device_inst;
     std::string power_mode;
-    std::array<std::unique_ptr<ChatModel>, 2> chat_models;
+    std::array<std::shared_ptr<ChatModel>, 2> chat_models;
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
     std::unique_ptr<AutoDecisionModel> decision_engine;
@@ -271,4 +280,5 @@ private:
     bool auto_model_enabled = false;
     std::vector<std::string> auto_model_allowlist;
     RouteHooks route_hooks_;
+    std::unique_ptr<Lfm3BatchScheduler> lfm3_batch_scheduler_;
 };

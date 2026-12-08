@@ -5,6 +5,8 @@
 #pragma once
 #include "AutoModel/automodel.hpp"
 
+struct lfm3_batch_api;
+
 /************              LFM3 family            **************/
 class LFM3 : public AutoModel {
 private:
@@ -20,7 +22,29 @@ public:
     bool insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; }) override;
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
+    struct BatchPromptRender {
+        std::string text;
+        std::string prompt_tail;
+        std::vector<int> tokens;
+    };
+
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
+    std::string apply_chat_template_with_think(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool think_on, bool continue_final_message = false);
+
+    /// \brief Multi-slot persistent B=1..8 batching accessors for continuous-batching server scheduling.
+    ///        All batch helpers are non-mutating on enable_think and continued_turn_.
+    BatchPromptRender prepare_batch_prompt(nlohmann::ordered_json& messages, nlohmann::ordered_json tools, bool think_on, bool continue_final_message = false);
+    const lfm3_batch_api* batch_api() const;
+    void* batch_engine_ptr() const { return static_cast<void*>(this->lm_engine); }
+    Tokenizer* batch_tokenizer() const { return this->tokenizer.get(); }
+    const std::vector<int>& eos_ids() const { return this->eos_token_ids; }
+    bool is_eos_token(int id) const;
+    bool is_normal_token_id(int id) { return this->is_normal_token(id); }
+    std::string decode_token_text(int id) { return this->token_text(id); }
+    void invalidate_live_context() { this->clear_context(); }
+    sampler_config default_sampler_config() const { return this->loaded_sampler_config; }
+    int max_context_length() const { return static_cast<int>(this->MAX_L); }
+    bool default_thinking_enabled() const { return this->loaded_thinking; }
     bool thinking_enabled() const override {
         return this->enable_think;
     }
